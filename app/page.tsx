@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useOptimistic, useTransition, useRef } from "react";
+import { useState, useOptimistic, useTransition, useRef, useEffect } from "react";
 import { createClient } from "@/utils/supabase/client";
 
 interface BetItem {
@@ -15,7 +15,6 @@ interface BetItem {
 export default function BettingPage() {
   const supabase = createClient();
   const [isPending, startTransition] = useTransition();
-  // ใช้ Ref เพื่อจัดการเรื่องการย้ายช่อง Focus
   const tableRef = useRef<HTMLTableElement>(null);
 
   const [inputs, setInputs] = useState<BetItem[]>(
@@ -29,7 +28,23 @@ export default function BettingPage() {
     (state, newData) => [...state, ...newData]
   );
 
-  // ฟังก์ชันย้าย Focus เมื่อกด Enter
+  // --- วางโค้ดใหม่ตรงนี้ครับ ---
+  useEffect(() => {
+    const fetchInitialData = async () => {
+      const { data, error } = await supabase
+        .from("number")
+        .select("*")
+        .order("created_at", { ascending: true });
+
+      if (!error && data) {
+        setDbData(data);
+      }
+    };
+    fetchInitialData();
+  }, [supabase]);
+  // --------------------------
+
+  // ฟังก์ชันย้าย Focus เมื่อกด Enter (ของเดิมของคุณ...)
   const handleKeyDown = (e: React.KeyboardEvent, rowIndex: number, colIndex: number) => {
     if (e.key === "Enter") {
       e.preventDefault();
@@ -54,6 +69,7 @@ export default function BettingPage() {
   };
 
   const handleSubmit = async () => {
+    // 1. กรองและแปลงข้อมูลที่พึ่งกรอกให้เป็นตัวเลข
     const rawData = inputs
       .filter((item) => item.number !== "")
       .map((item) => ({
@@ -65,7 +81,7 @@ export default function BettingPage() {
 
     if (rawData.length === 0) return;
 
-    // 1. รวมเลขซ้ำในกลุ่มที่พึ่งกรอก (เหมือนเดิมที่แก้ไป)
+    // 2. รวมเลขที่ซ้ำกัน "ในกลุ่มที่พึ่งกรอกใหม่" ให้เรียบร้อยก่อน
     const currentBatchMerged = rawData.reduce((acc: BetItem[], curr) => {
       const existing = acc.find((item) => item.number === curr.number);
       if (existing) {
@@ -79,35 +95,41 @@ export default function BettingPage() {
     }, [] as BetItem[]);
 
     startTransition(async () => {
-      // 2. คำนวณเพื่อแสดงผลแบบ Optimistic (บวกกับ dbData เดิมที่มีอยู่)
-      const nextState = [...dbData];
-      currentBatchMerged.forEach(newItem => {
-        const idx = nextState.findIndex(d => d.number === newItem.number);
-        if (idx > -1) {
-          nextState[idx] = {
-            ...nextState[idx],
-            bon: Number(nextState[idx].bon) + Number(newItem.bon),
-            lang: Number(nextState[idx].lang) + Number(newItem.lang),
-            tod: Number(nextState[idx].tod) + Number(newItem.tod),
+      // 3. แสดงผลแบบ Optimistic ทันที (บวกเข้ากับหน้าจอฝั่งขวา)
+      addOptimisticData(currentBatchMerged);
+
+      // 4. ส่งไปที่ Supabase
+      // เราจะวนลูปส่ง หรือใช้เทคนิคพิเศษเพื่อให้ DB บวกค่าเดิม (SQL)
+      // แต่เพื่อความง่าย เราจะคำนวณค่า "ยอดรวมใหม่ทั้งหมด" ส่งไป Upsert ครับ
+
+      const finalDataToSync = currentBatchMerged.map(newItem => {
+        const existingInDb = dbData.find(d => d.number === newItem.number);
+        if (existingInDb) {
+          return {
+            ...existingInDb,
+            // ใช้ Number() ครอบทั้งฝั่งซ้ายและขวา เพื่อความชัวร์
+            bon: Number(existingInDb.bon) + Number(newItem.bon),
+            lang: Number(existingInDb.lang) + Number(newItem.lang),
+            tod: Number(existingInDb.tod) + Number(newItem.tod),
           };
-        } else {
-          nextState.push(newItem);
         }
+        return newItem;
       });
 
-      addOptimisticData(currentBatchMerged); // เพื่อให้ UI ฝั่งขวาขยับทันที
-
-      // 3. ส่งข้อมูลไปที่ Supabase ด้วยเทคนิค Upsert (ถ้ามีเลขเดิมให้ทับ/บวก)
-      // หมายเหตุ: การทำบวกในระดับ DB โดยตรงด้วย upsert ต้องใช้ RPC หรือจัดการ Logic ให้ดี
-      // ในที่นี้เราจะส่งค่าที่ "บวกแล้ว" ไปทับรายการเดิมครับ
       const { data, error } = await supabase
         .from("number")
-        .upsert(nextState, { onConflict: 'number' })
+        .upsert(finalDataToSync, { onConflict: 'number' })
         .select();
 
       if (!error && data) {
-        setDbData(nextState); // อัปเดต State จริงด้วยค่าที่รวมยอดแล้ว
+        // 5. ดึงข้อมูลใหม่ล่าสุดจาก DB มาแสดง (เพื่อความแม่นยำ)
+        const { data: updatedData } = await supabase.from("number").select("*").order("created_at", { ascending: true });
+        if (updatedData) setDbData(updatedData);
+
         setInputs(Array(10).fill({ number: "", bon: "", lang: "", tod: "" }));
+        tableRef.current?.querySelector("input")?.focus();
+      } else if (error) {
+        alert("เกิดข้อผิดพลาด: " + error.message);
       }
     });
   };
@@ -133,6 +155,12 @@ export default function BettingPage() {
       }
     });
   };
+
+  // คำนวณยอดรวมจากช่องที่กำลังกรอกอยู่ (ฝั่งซ้าย)
+  const inputTotalBon = inputs.reduce((a, b) => a + (Number(b.bon) || 0), 0);
+  const inputTotalLang = inputs.reduce((a, b) => a + (Number(b.lang) || 0), 0);
+  const inputTotalTod = inputs.reduce((a, b) => a + (Number(b.tod) || 0), 0);
+  const inputTotalAll = inputTotalBon + inputTotalLang + inputTotalTod;
 
   return (
     <div className="flex flex-col md:flex-row gap-4 p-6 bg-gray-100 min-h-screen">
@@ -163,8 +191,21 @@ export default function BettingPage() {
                 ))}
               </tr>
             ))}
+            {/* แถวสรุปยอดเรียลไทม์ (เพิ่มเข้าไปใหม่) */}
+            <tr className="bg-yellow-50 font-bold sticky bottom-0 border-t-2 border-gray-300">
+              <td className="p-3 border text-gray-700 text-right">รวมยอดแทงชุดนี้:</td>
+              <td className="p-3 border text-blue-700">{inputTotalBon.toLocaleString()}</td>
+              <td className="p-3 border text-blue-700">{inputTotalLang.toLocaleString()}</td>
+              <td className="p-3 border text-blue-700">{inputTotalTod.toLocaleString()}</td>
+            </tr>
           </tbody>
         </table>
+
+        {/* แสดงยอดรวมสุทธิเด่นๆ เหนือปุ่มกดยืนยัน */}
+        <div className="bg-gray-800 text-white p-3 flex justify-between items-center px-6">
+          <span>ยอดรวมสุทธิที่จะส่ง:</span>
+          <span className="text-xl font-bold text-yellow-400">{inputTotalAll.toLocaleString()} บาท</span>
+        </div>
         <button
           onClick={handleSubmit}
           disabled={isPending}
@@ -206,24 +247,24 @@ export default function BettingPage() {
         </table>
 
         {/* ตารางแสดงผลฝั่งขวา */}
-<div className="flex-1 bg-white shadow-md rounded-lg overflow-hidden border border-gray-200 flex flex-col">
-  <div className="p-3 bg-gray-50 border-b flex justify-between items-center">
-    <h2 className="font-bold text-[#1a5f54]">รายการข้อมูลทั้งหมด</h2>
-    <button 
-      onClick={handleClearAll}
-      disabled={isPending || optimisticData.length === 0}
-      className="bg-red-600 hover:bg-red-700 text-white text-xs font-bold py-2 px-4 rounded transition disabled:bg-gray-300"
-    >
-      ล้างข้อมูลทั้งหมด
-    </button>
-  </div>
-  
-  <div className="overflow-y-auto flex-1">
-    <table className="w-full text-center border-collapse">
-      {/* ... โครงสร้าง thead/tbody เดิมของคุณ ... */}
-    </table>
-  </div>
-</div>
+        <div className="flex-1 bg-white shadow-md rounded-lg overflow-hidden border border-gray-200 flex flex-col">
+          <div className="p-3 bg-gray-50 border-b flex justify-between items-center">
+            <h2 className="font-bold text-[#1a5f54]">รายการข้อมูลทั้งหมด</h2>
+            <button
+              onClick={handleClearAll}
+              disabled={isPending || optimisticData.length === 0}
+              className="bg-red-600 hover:bg-red-700 text-white text-xs font-bold py-2 px-4 rounded transition disabled:bg-gray-300"
+            >
+              ล้างข้อมูลทั้งหมด
+            </button>
+          </div>
+
+          <div className="overflow-y-auto flex-1">
+            <table className="w-full text-center border-collapse">
+              {/* ... โครงสร้าง thead/tbody เดิมของคุณ ... */}
+            </table>
+          </div>
+        </div>
       </div>
     </div>
   );
