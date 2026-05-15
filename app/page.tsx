@@ -5,7 +5,7 @@ import { createClient } from "@/utils/supabase/client";
 
 interface BetItem {
   id?: string;
-  number: number | string;
+  number: string;
   bon: number | string;
   lang: number | string;
   tod: number | string;
@@ -31,7 +31,7 @@ export default function BettingPage() {
     (state, newData) => {
       const merged = [...state];
       for (const newItem of newData) {
-        const existingIdx = merged.findIndex((d) => Number(d.number) === Number(newItem.number));
+        const existingIdx = merged.findIndex((d) => d.number === newItem.number);
         if (existingIdx >= 0) {
           merged[existingIdx] = {
             ...merged[existingIdx],
@@ -88,7 +88,7 @@ export default function BettingPage() {
     const rawData = inputs
       .filter((item) => item.number !== "" && item.number !== null)
       .map((item) => ({
-        number: Number(item.number),
+        number: String(item.number),
         bon: Number(item.bon) || 0,
         lang: Number(item.lang) || 0,
         tod: Number(item.tod) || 0,
@@ -115,13 +115,13 @@ export default function BettingPage() {
 
       // 4. เตรียมข้อมูลส่ง Supabase — generate UUID สำหรับ record ใหม่เสมอ
       const finalDataToSync = currentBatchMerged.map((newItem) => {
-        const existingInDb = dbData.find((d) => Number(d.number) === Number(newItem.number));
+        const existingInDb = dbData.find((d) => d.number === newItem.number);
 
         if (existingInDb && existingInDb.id) {
           // อัปเดต record เดิม
           return {
             id: existingInDb.id,
-            number: Number(newItem.number),
+            number: newItem.number,
             bon: Number(existingInDb.bon) + Number(newItem.bon),
             lang: Number(existingInDb.lang) + Number(newItem.lang),
             tod: Number(existingInDb.tod) + Number(newItem.tod),
@@ -131,12 +131,13 @@ export default function BettingPage() {
         // สร้าง record ใหม่ — generate UUID เอง (แก้ bug หลัก)
         return {
           id: crypto.randomUUID(),
-          number: Number(newItem.number),
+          number: newItem.number,
           bon: Number(newItem.bon),
           lang: Number(newItem.lang),
           tod: Number(newItem.tod),
         };
       });
+      console.log("finalDataToSync:", JSON.stringify(finalDataToSync, null, 2));
 
       // 5. Upsert ไป Supabase
       const { error } = await supabase
