@@ -19,7 +19,7 @@ export default function BettingPage() {
 
   const emptyRow = () => ({ number: "", bon: "", lang: "", tod: "" });
 
-  const [inputs, setInputs] = useState<BetItem[]>(Array(10).fill(null).map(emptyRow));
+  const [inputs, setInputs] = useState<BetItem[]>(Array(100).fill(null).map(emptyRow));
   const [dbData, setDbData] = useState<BetItem[]>([]);
 
   // เรียงตาม number น้อยไปมาก
@@ -155,7 +155,7 @@ export default function BettingPage() {
         }
 
         // 7. เคลียร์ input และ focus กลับบรรทัดแรก
-        setInputs(Array(10).fill(null).map(emptyRow));
+        setInputs(Array(100).fill(null).map(emptyRow));
         setTimeout(() => {
           const firstInput = inputTableRef.current?.querySelector("input");
           (firstInput as HTMLInputElement)?.focus();
