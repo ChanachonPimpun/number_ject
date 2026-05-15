@@ -4,7 +4,7 @@ import { useState, useOptimistic, useTransition, useRef, useEffect } from "react
 import { createClient } from "@/utils/supabase/client";
 
 interface BetItem {
-  id?: number;
+  id?: string;
   number: number | string;
   bon: number | string;
   lang: number | string;
@@ -15,47 +15,62 @@ interface BetItem {
 export default function BettingPage() {
   const supabase = createClient();
   const [isPending, startTransition] = useTransition();
-  const tableRef = useRef<HTMLTableElement>(null);
+  const inputTableRef = useRef<HTMLDivElement>(null);
 
-  const [inputs, setInputs] = useState<BetItem[]>(
-    Array(10).fill({ number: "", bon: "", lang: "", tod: "" })
-  );
+  const emptyRow = () => ({ number: "", bon: "", lang: "", tod: "" });
 
+  const [inputs, setInputs] = useState<BetItem[]>(Array(10).fill(null).map(emptyRow));
   const [dbData, setDbData] = useState<BetItem[]>([]);
+
+  // เรียงตาม number น้อยไปมาก
+  const sortByNumber = (data: BetItem[]) =>
+    [...data].sort((a, b) => Number(a.number) - Number(b.number));
 
   const [optimisticData, addOptimisticData] = useOptimistic<BetItem[], BetItem[]>(
     dbData,
-    (state, newData) => [...state, ...newData]
+    (state, newData) => {
+      const merged = [...state];
+      for (const newItem of newData) {
+        const existingIdx = merged.findIndex((d) => Number(d.number) === Number(newItem.number));
+        if (existingIdx >= 0) {
+          merged[existingIdx] = {
+            ...merged[existingIdx],
+            bon: Number(merged[existingIdx].bon) + Number(newItem.bon),
+            lang: Number(merged[existingIdx].lang) + Number(newItem.lang),
+            tod: Number(merged[existingIdx].tod) + Number(newItem.tod),
+          };
+        } else {
+          merged.push(newItem);
+        }
+      }
+      return sortByNumber(merged);
+    }
   );
 
-  // --- วางโค้ดใหม่ตรงนี้ครับ ---
+  // โหลดข้อมูลครั้งแรก
   useEffect(() => {
     const fetchInitialData = async () => {
       const { data, error } = await supabase
         .from("number")
-        .select("*")
-        .order("created_at", { ascending: true });
+        .select("*");
 
       if (!error && data) {
-        setDbData(data);
+        setDbData(sortByNumber(data));
       }
     };
     fetchInitialData();
-  }, [supabase]);
-  // --------------------------
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // ฟังก์ชันย้าย Focus เมื่อกด Enter (ของเดิมของคุณ...)
+  // ย้าย focus เมื่อกด Enter (4 คอลัมน์ต่อแถว)
   const handleKeyDown = (e: React.KeyboardEvent, rowIndex: number, colIndex: number) => {
     if (e.key === "Enter") {
       e.preventDefault();
-      const inputs = tableRef.current?.querySelectorAll("input");
-      if (inputs) {
-        // คำนวณหาลำดับถัดไปของ Input (มี 4 คอลัมน์)
+      const allInputs = inputTableRef.current?.querySelectorAll("input");
+      if (allInputs) {
         const nextIndex = rowIndex * 4 + colIndex + 1;
-        if (nextIndex < inputs.length) {
-          (inputs[nextIndex] as HTMLInputElement).focus();
+        if (nextIndex < allInputs.length) {
+          (allInputs[nextIndex] as HTMLInputElement).focus();
         } else {
-          // ถ้าเป็นช่องสุดท้าย ให้ไปกดปุ่มยืนยัน
           handleSubmit();
         }
       }
@@ -69,9 +84,9 @@ export default function BettingPage() {
   };
 
   const handleSubmit = async () => {
-    // 1. กรองและแปลงข้อมูลที่พึ่งกรอกให้เป็นตัวเลข
+    // 1. กรองและแปลงข้อมูล
     const rawData = inputs
-      .filter((item) => item.number !== "")
+      .filter((item) => item.number !== "" && item.number !== null)
       .map((item) => ({
         number: Number(item.number),
         bon: Number(item.bon) || 0,
@@ -81,7 +96,7 @@ export default function BettingPage() {
 
     if (rawData.length === 0) return;
 
-    // 2. รวมเลขที่ซ้ำกัน "ในกลุ่มที่พึ่งกรอกใหม่" ให้เรียบร้อยก่อน
+    // 2. รวมเลขซ้ำในกลุ่มเดียวกัน
     const currentBatchMerged = rawData.reduce((acc: BetItem[], curr) => {
       const existing = acc.find((item) => item.number === curr.number);
       if (existing) {
@@ -92,178 +107,238 @@ export default function BettingPage() {
         acc.push({ ...curr });
       }
       return acc;
-    }, [] as BetItem[]);
+    }, []);
 
     startTransition(async () => {
-      // 3. แสดงผลแบบ Optimistic ทันที (บวกเข้ากับหน้าจอฝั่งขวา)
+      // 3. Optimistic update ทันที
       addOptimisticData(currentBatchMerged);
 
-      // 4. ส่งไปที่ Supabase
-      // เราจะวนลูปส่ง หรือใช้เทคนิคพิเศษเพื่อให้ DB บวกค่าเดิม (SQL)
-      // แต่เพื่อความง่าย เราจะคำนวณค่า "ยอดรวมใหม่ทั้งหมด" ส่งไป Upsert ครับ
+      // 4. เตรียมข้อมูลส่ง Supabase — generate UUID สำหรับ record ใหม่เสมอ
+      const finalDataToSync = currentBatchMerged.map((newItem) => {
+        const existingInDb = dbData.find((d) => Number(d.number) === Number(newItem.number));
 
-      const finalDataToSync = currentBatchMerged.map(newItem => {
-        const existingInDb = dbData.find(d => d.number === newItem.number);
-        if (existingInDb) {
+        if (existingInDb && existingInDb.id) {
+          // อัปเดต record เดิม
           return {
-            ...existingInDb,
-            // ใช้ Number() ครอบทั้งฝั่งซ้ายและขวา เพื่อความชัวร์
+            id: existingInDb.id,
+            number: Number(newItem.number),
             bon: Number(existingInDb.bon) + Number(newItem.bon),
             lang: Number(existingInDb.lang) + Number(newItem.lang),
             tod: Number(existingInDb.tod) + Number(newItem.tod),
           };
         }
-        return newItem;
+
+        // สร้าง record ใหม่ — generate UUID เอง (แก้ bug หลัก)
+        return {
+          id: crypto.randomUUID(),
+          number: Number(newItem.number),
+          bon: Number(newItem.bon),
+          lang: Number(newItem.lang),
+          tod: Number(newItem.tod),
+        };
       });
 
-      const { data, error } = await supabase
+      // 5. Upsert ไป Supabase
+      const { error } = await supabase
         .from("number")
-        .upsert(finalDataToSync, { onConflict: 'number' })
+        .upsert(finalDataToSync, { onConflict: "number" })
         .select();
 
-      if (!error && data) {
-        // 5. ดึงข้อมูลใหม่ล่าสุดจาก DB มาแสดง (เพื่อความแม่นยำ)
-        const { data: updatedData } = await supabase.from("number").select("*").order("created_at", { ascending: true });
-        if (updatedData) setDbData(updatedData);
+      if (!error) {
+        // 6. ดึงข้อมูลล่าสุดจาก DB แล้วเรียงตาม insertOrder
+        const { data: updatedData } = await supabase
+          .from("number")
+          .select("*");
 
-        setInputs(Array(10).fill({ number: "", bon: "", lang: "", tod: "" }));
-        tableRef.current?.querySelector("input")?.focus();
-      } else if (error) {
+        if (updatedData) {
+          setDbData(sortByNumber(updatedData));
+        }
+
+        // 7. เคลียร์ input และ focus กลับบรรทัดแรก
+        setInputs(Array(10).fill(null).map(emptyRow));
+        setTimeout(() => {
+          const firstInput = inputTableRef.current?.querySelector("input");
+          (firstInput as HTMLInputElement)?.focus();
+        }, 50);
+      } else {
         alert("เกิดข้อผิดพลาด: " + error.message);
       }
     });
   };
 
   const handleClearAll = async () => {
-    // แจ้งเตือนเพื่อความแน่ใจก่อนลบ
     if (!confirm("คุณแน่ใจหรือไม่ว่าต้องการล้างข้อมูลทั้งหมดในตาราง?")) return;
 
     startTransition(async () => {
-      // 1. ลบใน Database (ลบทุกแถวที่ id ไม่เป็นค่าว่าง)
       const { error } = await supabase
         .from("number")
         .delete()
-        .neq("number", -1); // เงื่อนไขหลอกๆ เพื่อให้ลบได้ทุกแถว (หรือใช้ .gt('id', 0) ถ้ามี id)
+        .neq("id", "00000000-0000-0000-0000-000000000000"); // ลบทุก row
 
       if (!error) {
-        // 2. ลบในหน้าจอ (State)
         setDbData([]);
-        alert("ล้างข้อมูลเรียบร้อยแล้ว");
       } else {
-        console.error("Error clearing data:", error.message);
         alert("ไม่สามารถล้างข้อมูลได้: " + error.message);
       }
     });
   };
 
-  // คำนวณยอดรวมจากช่องที่กำลังกรอกอยู่ (ฝั่งซ้าย)
+  // คำนวณยอดรวม input ฝั่งซ้าย
   const inputTotalBon = inputs.reduce((a, b) => a + (Number(b.bon) || 0), 0);
   const inputTotalLang = inputs.reduce((a, b) => a + (Number(b.lang) || 0), 0);
   const inputTotalTod = inputs.reduce((a, b) => a + (Number(b.tod) || 0), 0);
   const inputTotalAll = inputTotalBon + inputTotalLang + inputTotalTod;
 
+  // คำนวณยอดรวม DB ฝั่งขวา
+  const dbTotalBon = optimisticData.reduce((a, b) => a + Number(b.bon || 0), 0);
+  const dbTotalLang = optimisticData.reduce((a, b) => a + Number(b.lang || 0), 0);
+  const dbTotalTod = optimisticData.reduce((a, b) => a + Number(b.tod || 0), 0);
+
   return (
     <div className="flex flex-col md:flex-row gap-4 p-6 bg-gray-100 min-h-screen">
-      {/* ตารางฝั่งซ้าย */}
-      <div className="flex-1 bg-white shadow-md rounded-lg overflow-hidden border border-gray-200 h-[650px] overflow-y-auto">
-        <table ref={tableRef} className="w-full text-center border-collapse">
-          <thead className="sticky top-0 z-10">
-            <tr className="bg-[#1a5f54] text-white">
-              <th className="p-3 border">หมายเลข</th>
-              <th className="p-3 border">บน</th>
-              <th className="p-3 border">ล่าง</th>
-              <th className="p-3 border">โต๊ด</th>
-            </tr>
-          </thead>
-          <tbody>
-            {inputs.map((input, idx) => (
-              <tr key={idx}>
-                {(["number", "bon", "lang", "tod"] as const).map((field, colIdx) => (
-                  <td key={field} className="border p-1">
+
+      {/* ===== ตารางฝั่งซ้าย (Input) ===== */}
+      <div className="flex-1 bg-white shadow-md rounded-lg overflow-hidden border border-gray-200 h-[650px] flex flex-col">
+
+        {/* หัวตาราง */}
+        <div className="bg-[#1a5f54] text-white flex">
+          <div className="flex-1 p-3 border-r border-teal-700 text-center font-bold">หมายเลข</div>
+          <div className="flex-[0.8] p-3 border-r border-teal-700 text-center font-bold">บน</div>
+          <div className="flex-[0.8] p-3 border-r border-teal-700 text-center font-bold">ล่าง</div>
+          <div className="flex-[0.8] p-3 text-center font-bold">โต๊ด</div>
+        </div>
+
+        {/* ตาราง Input (scrollable) */}
+        <div className="flex-1 overflow-y-auto" ref={inputTableRef}>
+          <table className="w-full text-center border-collapse table-fixed">
+            <tbody>
+              {inputs.map((input, idx) => (
+                <tr key={idx} className="border-b">
+                  <td className="p-1 border-r w-1/4">
                     <input
                       type="text"
                       className="w-full p-2 border rounded text-black font-bold focus:bg-yellow-50 outline-none"
-                      value={input[field]}
-                      onChange={(e) => handleInputChange(idx, field, e.target.value)}
-                      onKeyDown={(e) => handleKeyDown(e, idx, colIdx)}
+                      value={input.number}
+                      onChange={(e) => handleInputChange(idx, "number", e.target.value)}
+                      onKeyDown={(e) => handleKeyDown(e, idx, 0)}
                     />
                   </td>
-                ))}
-              </tr>
-            ))}
-            {/* แถวสรุปยอดเรียลไทม์ (เพิ่มเข้าไปใหม่) */}
-            <tr className="bg-yellow-50 font-bold sticky bottom-0 border-t-2 border-gray-300">
-              <td className="p-3 border text-gray-700 text-right">รวมยอดแทงชุดนี้:</td>
-              <td className="p-3 border text-blue-700">{inputTotalBon.toLocaleString()}</td>
-              <td className="p-3 border text-blue-700">{inputTotalLang.toLocaleString()}</td>
-              <td className="p-3 border text-blue-700">{inputTotalTod.toLocaleString()}</td>
-            </tr>
-          </tbody>
-        </table>
-
-        {/* แสดงยอดรวมสุทธิเด่นๆ เหนือปุ่มกดยืนยัน */}
-        <div className="bg-gray-800 text-white p-3 flex justify-between items-center px-6">
-          <span>ยอดรวมสุทธิที่จะส่ง:</span>
-          <span className="text-xl font-bold text-yellow-400">{inputTotalAll.toLocaleString()} บาท</span>
+                  <td className="p-1 border-r w-[20%]">
+                    <input
+                      type="text"
+                      className="w-full p-2 border rounded text-black font-bold focus:bg-yellow-50 outline-none"
+                      value={input.bon}
+                      onChange={(e) => handleInputChange(idx, "bon", e.target.value)}
+                      onKeyDown={(e) => handleKeyDown(e, idx, 1)}
+                    />
+                  </td>
+                  <td className="p-1 border-r w-[20%]">
+                    <input
+                      type="text"
+                      className="w-full p-2 border rounded text-black font-bold focus:bg-yellow-50 outline-none"
+                      value={input.lang}
+                      onChange={(e) => handleInputChange(idx, "lang", e.target.value)}
+                      onKeyDown={(e) => handleKeyDown(e, idx, 2)}
+                    />
+                  </td>
+                  <td className="p-1 w-[20%]">
+                    <input
+                      type="text"
+                      className="w-full p-2 border rounded text-black font-bold focus:bg-yellow-50 outline-none"
+                      value={input.tod}
+                      onChange={(e) => handleInputChange(idx, "tod", e.target.value)}
+                      onKeyDown={(e) => handleKeyDown(e, idx, 3)}
+                    />
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
         </div>
-        <button
-          onClick={handleSubmit}
-          disabled={isPending}
-          className="sticky bottom-0 w-full bg-[#1a5f54] text-white font-bold py-4 hover:bg-[#144a41] disabled:bg-gray-400"
-        >
-          {isPending ? "กำลังบันทึก..." : "ยืนยันการแทง"}
-        </button>
+
+        {/* สรุปยอดรวม */}
+        <div className="bg-gray-100 border-t-2 border-gray-300">
+          <div className="flex text-center font-bold text-blue-800 bg-yellow-50">
+            <div className="flex-1 p-2 border-r border-gray-300 text-gray-600 text-right pr-4">รวมชุดนี้:</div>
+            <div className="flex-[0.8] p-2 border-r border-gray-300">{inputTotalBon.toLocaleString()}</div>
+            <div className="flex-[0.8] p-2 border-r border-gray-300">{inputTotalLang.toLocaleString()}</div>
+            <div className="flex-[0.8] p-2">{inputTotalTod.toLocaleString()}</div>
+          </div>
+
+          <div className="bg-gray-800 text-white p-3 flex justify-between items-center px-6">
+            <span className="text-sm text-gray-300">ยอดรวมสุทธิที่จะส่ง:</span>
+            <span className="text-xl font-bold text-yellow-400">
+              {inputTotalAll.toLocaleString()}{" "}
+              <span className="text-sm font-normal text-gray-300 ml-1">บาท</span>
+            </span>
+          </div>
+
+          <button
+            onClick={handleSubmit}
+            disabled={isPending || inputTotalAll === 0}
+            className="w-full bg-[#1a5f54] text-white font-bold py-4 hover:bg-[#144a41] disabled:bg-gray-400 transition uppercase tracking-wider"
+          >
+            {isPending ? "กำลังบันทึกข้อมูล..." : "ยืนยันการแทงชุดนี้"}
+          </button>
+        </div>
       </div>
 
-      {/* ตารางแสดงผลฝั่งขวา (เหมือนเดิม) */}
-      <div className="flex-1 bg-white shadow-md rounded-lg overflow-hidden border border-gray-200">
-        <table className="w-full text-center border-collapse">
-          <thead>
-            <tr className="bg-[#1a5f54] text-white">
-              <th className="p-3 border">ลำดับ</th>
-              <th className="p-3 border">หมายเลข</th>
-              <th className="p-3 border">บน</th>
-              <th className="p-3 border">ล่าง</th>
-              <th className="p-3 border">โต๊ด</th>
-            </tr>
-          </thead>
-          <tbody>
-            {optimisticData.map((item, idx) => (
-              <tr key={idx} className="hover:bg-gray-50 border-b">
-                <td className="p-2 text-sm text-gray-500">{idx + 1}</td>
-                <td className="p-2 font-bold text-black">{item.number}</td>
-                <td className="p-2 text-black">{item.bon || 0}</td>
-                <td className="p-2 text-black">{item.lang || 0}</td>
-                <td className="p-2 text-black">{item.tod || 0}</td>
-              </tr>
-            ))}
-            <tr className="bg-gray-200 font-bold">
-              <td colSpan={2} className="p-3 text-right">รวม</td>
-              <td className="p-3 text-red-600">{optimisticData.reduce((a, b) => a + Number(b.bon || 0), 0)}</td>
-              <td className="p-3 text-red-600">{optimisticData.reduce((a, b) => a + Number(b.lang || 0), 0)}</td>
-              <td className="p-3 text-red-600">{optimisticData.reduce((a, b) => a + Number(b.tod || 0), 0)}</td>
-            </tr>
-          </tbody>
-        </table>
+      {/* ===== ตารางฝั่งขวา (แสดงผล DB) ===== */}
+      <div className="flex-1 bg-white shadow-md rounded-lg overflow-hidden border border-gray-200 h-[650px] flex flex-col">
 
-        {/* ตารางแสดงผลฝั่งขวา */}
-        <div className="flex-1 bg-white shadow-md rounded-lg overflow-hidden border border-gray-200 flex flex-col">
-          <div className="p-3 bg-gray-50 border-b flex justify-between items-center">
-            <h2 className="font-bold text-[#1a5f54]">รายการข้อมูลทั้งหมด</h2>
-            <button
-              onClick={handleClearAll}
-              disabled={isPending || optimisticData.length === 0}
-              className="bg-red-600 hover:bg-red-700 text-white text-xs font-bold py-2 px-4 rounded transition disabled:bg-gray-300"
-            >
-              ล้างข้อมูลทั้งหมด
-            </button>
-          </div>
+        {/* หัว + ปุ่มล้าง */}
+        <div className="p-3 bg-[#1a5f54] flex justify-between items-center">
+          <h2 className="font-bold text-white">รายการข้อมูลทั้งหมด</h2>
+          <button
+            onClick={handleClearAll}
+            disabled={isPending || optimisticData.length === 0}
+            className="bg-red-500 hover:bg-red-600 text-white text-xs font-bold py-2 px-4 rounded transition disabled:bg-gray-400"
+          >
+            ล้างข้อมูลทั้งหมด
+          </button>
+        </div>
 
-          <div className="overflow-y-auto flex-1">
-            <table className="w-full text-center border-collapse">
-              {/* ... โครงสร้าง thead/tbody เดิมของคุณ ... */}
-            </table>
-          </div>
+        {/* หัวคอลัมน์ */}
+        <div className="bg-gray-100 border-b border-gray-300 flex text-center font-bold text-xs text-gray-600">
+          <div className="w-10 p-2 border-r">#</div>
+          <div className="flex-1 p-2 border-r">หมายเลข</div>
+          <div className="flex-1 p-2 border-r">บน</div>
+          <div className="flex-1 p-2 border-r">ล่าง</div>
+          <div className="flex-1 p-2">โต๊ด</div>
+        </div>
+
+        {/* รายการ (scrollable) */}
+        <div className="flex-1 overflow-y-auto">
+          <table className="w-full text-center border-collapse">
+            <tbody>
+              {optimisticData.length === 0 ? (
+                <tr>
+                  <td colSpan={5} className="p-8 text-gray-400 text-sm">
+                    ยังไม่มีข้อมูล
+                  </td>
+                </tr>
+              ) : (
+                optimisticData.map((item, idx) => (
+                  <tr key={item.id ?? idx} className="hover:bg-gray-200 border-b">
+                    <td className="p-2 text-sm text-gray-400 w-10">{idx + 1}</td>
+                    <td className="p-2 font-bold text-black">{item.number}</td>
+                    <td className="p-2 text-black">{Number(item.bon) || 0}</td>
+                    <td className="p-2 text-black">{Number(item.lang) || 0}</td>
+                    <td className="p-2 text-black">{Number(item.tod) || 0}</td>
+                  </tr>
+                ))
+              )}
+            </tbody>
+          </table>
+        </div>
+
+        {/* แถวรวมด้านล่าง */}
+        <div className="border-t-2 border-gray-300 bg-gray-200 flex text-center font-bold">
+          <div className="w-10 p-3"></div>
+          <div className="flex-1 p-3 text-right text-gray-600 text-sm">รวม</div>
+          <div className="flex-1 p-3 text-red-600">{dbTotalBon.toLocaleString()}</div>
+          <div className="flex-1 p-3 text-red-600">{dbTotalLang.toLocaleString()}</div>
+          <div className="flex-1 p-3 text-red-600">{dbTotalTod.toLocaleString()}</div>
         </div>
       </div>
     </div>
